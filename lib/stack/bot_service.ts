@@ -3,6 +3,8 @@ import { Table } from "aws-cdk-lib/aws-dynamodb";
 import { CfnEIP, Instance, InstanceClass, InstanceSize, InstanceType, MachineImage, Peer, Port, RouterType, SecurityGroup, Subnet, SubnetType, Vpc } from "aws-cdk-lib/aws-ec2";
 import { BlockDevice } from "aws-cdk-lib/aws-autoscaling";
 import { DockerImageAsset } from "aws-cdk-lib/aws-ecr-assets";
+import { Repository } from "aws-cdk-lib/aws-ecr";
+import { DockerImageName, ECRDeployment } from "cdk-ecr-deployment";
 import { AwsLogDriver, Cluster, ContainerImage, DeploymentControllerType, Ec2Service, Ec2TaskDefinition, PlacementConstraint, Protocol } from "aws-cdk-lib/aws-ecs";
 import { Role, ServicePrincipal } from "aws-cdk-lib/aws-iam";
 import { Bucket } from "aws-cdk-lib/aws-s3";
@@ -111,11 +113,30 @@ export class BotServiceStack extends Stack {
          * Task Definition
          */
 
-        // Build and push the Docker image to an ECR repository
+        // Build and push the Docker image to the CDK bootstrap's ECR repository
         const dockerImageAsset = new DockerImageAsset(this, 'MM-Bot-Image', {
             directory: path.join(__dirname, '../mm-bot'), // Path to your Dockerfile directory
         });
-    
+
+        // The bootstrap repository expires every image a day after it's pushed, and an ECS
+        // deployment keeps pulling the digest it first resolved. A new instance, or a deploy
+        // that leaves the task definition unchanged, then fails with CannotPullContainerError.
+        // So the task runs from a copy in this stack's own repository, which keeps the last
+        // few images. The copy is tagged with the asset hash, so it only changes when the
+        // bot's code does, and an unchanged copy is never overwritten by a rebuilt asset.
+        const imageRepository = new Repository(this, 'MM-Bot-Repository', {
+            repositoryName: `mm-bot-${props.stage}`,
+            lifecycleRules: [{
+                description: 'Keep the last 5 bot images, so the running one and a few to roll back to stay pullable.',
+                maxImageCount: 5,
+            }],
+        });
+        const imageTag = dockerImageAsset.imageTag;
+        const imageCopy = new ECRDeployment(this, 'MM-Bot-ImageCopy', {
+            src: new DockerImageName(dockerImageAsset.imageUri),
+            dest: new DockerImageName(imageRepository.repositoryUriForTag(imageTag)),
+        });
+
         // Define a task role
         const taskRole = new Role(this, 'MM-Bot-TaskRole', {
             assumedBy: new ServicePrincipal('ecs-tasks.amazonaws.com'),
@@ -141,7 +162,7 @@ export class BotServiceStack extends Stack {
          * Container
          */
         const container = ec2TaskDefinition.addContainer('MM-Bot-Container', {
-            image: ContainerImage.fromDockerImageAsset(dockerImageAsset),
+            image: ContainerImage.fromEcrRepository(imageRepository, imageTag),
             logging: AwsLogDriver.awsLogs({ streamPrefix: 'mm-bot' }),
             environment: {
                 SECRETS_BUCKET: props.secretsBucket.bucketName,
@@ -188,6 +209,11 @@ export class BotServiceStack extends Stack {
             ],
             healthCheckGracePeriod: Duration.seconds(120),
             minHealthyPercent: 0,
+            // Fail the deploy after a few tasks fail to start, instead of CloudFormation
+            // waiting hours for a service that can't stabilize.
+            circuitBreaker: { rollback: true },
         });
+        // The copy has to be in place before the service starts a task that pulls it.
+        ec2Service.node.addDependency(imageCopy);
     }
 }
