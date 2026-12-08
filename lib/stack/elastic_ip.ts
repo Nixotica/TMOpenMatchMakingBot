@@ -15,5 +15,10 @@ export class ElasticIpStack extends Stack {
         new CfnOutput(this, 'MM-Bot-ElasticIP-Output', {
             value: eip.attrPublicIp
         });
+        // Read by deploy-prod.yml to attach this address to the bot's instance, so the
+        // workflow follows the stack's address instead of a hard-coded allocation ID.
+        new CfnOutput(this, 'MM-Bot-ElasticIP-AllocationId-Output', {
+            value: eip.attrAllocationId
+        });
     }
 }
