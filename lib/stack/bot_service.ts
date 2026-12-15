@@ -6,7 +6,11 @@ import { DockerImageAsset } from "aws-cdk-lib/aws-ecr-assets";
 import { Repository } from "aws-cdk-lib/aws-ecr";
 import { DockerImageName, ECRDeployment } from "cdk-ecr-deployment";
 import { AwsLogDriver, Cluster, ContainerImage, DeploymentControllerType, Ec2Service, Ec2TaskDefinition, PlacementConstraint, Protocol } from "aws-cdk-lib/aws-ecs";
-import { Role, ServicePrincipal } from "aws-cdk-lib/aws-iam";
+import { PolicyStatement, Role, ServicePrincipal } from "aws-cdk-lib/aws-iam";
+import { Code, Function as LambdaFunction, Runtime } from "aws-cdk-lib/aws-lambda";
+import { Rule } from "aws-cdk-lib/aws-events";
+import { LambdaFunction as LambdaTarget } from "aws-cdk-lib/aws-events-targets";
+import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
 import { Bucket } from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
 import path = require("path");
@@ -48,6 +52,9 @@ export interface BotServiceStackProps extends StackProps {
 
     /** A table contianing the matches played info for a given player and queue. */
     matchesPlayedTable: Table,
+
+    /** The allocation ID of the Elastic IP that bmm.skiff.dev points at. */
+    elasticIpAllocationId: string,
 }
 
 /**
@@ -215,5 +222,87 @@ export class BotServiceStack extends Stack {
         });
         // The copy has to be in place before the service starts a task that pulls it.
         ec2Service.node.addDependency(imageCopy);
+
+        /**
+         * On/off switch and Elastic IP
+         */
+
+        // The group is replaced whenever a deploy picks up a new ECS AMI, so both functions
+        // and the rule take its name from here rather than from a fixed string.
+        const powerEnvironment = {
+            ASG_NAME: autoScalingGroup.autoScalingGroupName,
+            CLUSTER_NAME: cluster.clusterName,
+            SERVICE_NAME: ec2Service.serviceName,
+            EIP_ALLOCATION_ID: props.elasticIpAllocationId,
+        };
+        const powerCode = Code.fromAsset(path.join(__dirname, '../lambdas/bmm_power'), {
+            exclude: ['test_*', '__pycache__', '.pytest_cache'],
+        });
+        const associateAddress = new PolicyStatement({
+            actions: ['ec2:AssociateAddress'],
+            resources: [
+                this.formatArn({ service: 'ec2', resource: 'elastic-ip', resourceName: props.elasticIpAllocationId }),
+                this.formatArn({ service: 'ec2', resource: 'instance', resourceName: '*' }),
+                this.formatArn({ service: 'ec2', resource: 'network-interface', resourceName: '*' }),
+            ],
+        });
+
+        // Invoked by hand with {"state": "on" | "off" | "status"}. While off, the instance
+        // and the task are gone but the Elastic IP stays allocated, so the bot comes back
+        // on the same address.
+        const powerFunction = new LambdaFunction(this, 'MM-Bot-PowerFunction', {
+            functionName: `bmm-power-${props.stage}`,
+            description: 'Turns BMM on or off. Invoke with {"state": "on" | "off" | "status"}.',
+            runtime: Runtime.PYTHON_3_12,
+            handler: 'handler.power',
+            code: powerCode,
+            environment: powerEnvironment,
+            // Turning off waits up to 3 minutes for the bot's task to stop.
+            timeout: Duration.minutes(5),
+            logGroup: new LogGroup(this, 'MM-Bot-PowerLogs', { retention: RetentionDays.ONE_MONTH }),
+        });
+        powerFunction.addToRolePolicy(new PolicyStatement({
+            actions: ['autoscaling:UpdateAutoScalingGroup'],
+            resources: [autoScalingGroup.autoScalingGroupArn],
+        }));
+        powerFunction.addToRolePolicy(new PolicyStatement({
+            actions: ['ecs:UpdateService', 'ecs:DescribeServices'],
+            resources: [ec2Service.serviceArn],
+        }));
+        powerFunction.addToRolePolicy(new PolicyStatement({
+            // Describe calls can't be scoped to a resource.
+            actions: ['autoscaling:DescribeAutoScalingGroups', 'ec2:DescribeAddresses'],
+            resources: ['*'],
+        }));
+        powerFunction.addToRolePolicy(associateAddress);
+
+        // Attaches the Elastic IP to every instance the group launches: when the bot is
+        // turned on, and when AWS replaces the instance on its own. Before this, a replaced
+        // instance kept a random IP until the next deploy.
+        const attachFunction = new LambdaFunction(this, 'MM-Bot-AttachEipFunction', {
+            functionName: `bmm-attach-eip-${props.stage}`,
+            description: 'Attaches the bot\'s Elastic IP to each instance its auto scaling group launches.',
+            runtime: Runtime.PYTHON_3_12,
+            handler: 'handler.attach_on_launch',
+            code: powerCode,
+            environment: powerEnvironment,
+            // Waits for the launched instance to be running before attaching.
+            timeout: Duration.minutes(5),
+            logGroup: new LogGroup(this, 'MM-Bot-AttachEipLogs', { retention: RetentionDays.ONE_MONTH }),
+        });
+        attachFunction.addToRolePolicy(associateAddress);
+        attachFunction.addToRolePolicy(new PolicyStatement({
+            actions: ['ec2:DescribeInstances'],
+            resources: ['*'],
+        }));
+        new Rule(this, 'MM-Bot-InstanceLaunchRule', {
+            description: 'Attaches the bot\'s Elastic IP to each instance its auto scaling group launches.',
+            eventPattern: {
+                source: ['aws.autoscaling'],
+                detailType: ['EC2 Instance Launch Successful'],
+                detail: { AutoScalingGroupName: [autoScalingGroup.autoScalingGroupName] },
+            },
+            targets: [new LambdaTarget(attachFunction, { retryAttempts: 2 })],
+        });
     }
 }

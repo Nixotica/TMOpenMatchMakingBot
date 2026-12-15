@@ -42,6 +42,11 @@ if (process.env.STAGE == 'dev') {
     account: env.account,
     terminationProtection: true,
   }) 
+  const elasticIp = new ElasticIpStack(app, 'TmOpenMatchMakingBotStack-ElasticIp-prod', {
+    env: env,
+    stage: 'prod',
+    terminationProtection: true,
+  })
   new BotServiceStack(app, 'TmOpenMatchMakingBotStack-BotService-prod', {
     env: env,
     stage: 'prod',
@@ -56,11 +61,7 @@ if (process.env.STAGE == 'dev') {
     nextBotMatchIdTable: storage.nextBotMatchIdTable,
     persistedMatchesTable: storage.persistedMatchesTable,
     matchesPlayedTable: storage.matchesPlayedTable,
-    terminationProtection: true,
-  })
-  new ElasticIpStack(app, 'TmOpenMatchMakingBotStack-ElasticIp-prod', {
-    env: env,
-    stage: 'prod',
+    elasticIpAllocationId: elasticIp.allocationId,
     terminationProtection: true,
   })
   new ReadOnlyAccessStack(app, 'TmOpenMatchMakingBotStack-ReadOnlyAccess-prod', {
