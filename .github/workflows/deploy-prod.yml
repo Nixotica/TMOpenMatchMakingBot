@@ -49,6 +49,12 @@ jobs:
           pip install pytest
           pytest --maxfail=1 --disable-warnings 
 
+      - name: Run Lambda Tests
+        run: |
+          cd lib/lambdas/bmm_power/
+          python -m pip install boto3 pytest
+          pytest --maxfail=1 --disable-warnings
+
   deploy:
     name: Deploy to AWS
     runs-on: ubuntu-latest
@@ -67,6 +73,25 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-west-2
 
+      # A deploy updates the service to one task, which can't start while the bot is turned
+      # off and has no instance: CloudFormation would wait hours for it. So a deploy always
+      # turns the bot on first. Turn it back off with bmm-power-prod afterwards if needed.
+      - name: Turn the bot on
+        run: |
+          set -euo pipefail
+          if ! aws lambda get-function --function-name bmm-power-prod > /dev/null 2>&1; then
+            echo "bmm-power-prod doesn't exist yet; this deploy creates it."
+            exit 0
+          fi
+          ERROR=$(aws lambda invoke --function-name bmm-power-prod \
+            --cli-binary-format raw-in-base64-out --payload '{"state": "on"}' \
+            --query FunctionError --output text power.json)
+          if [ "$ERROR" != "None" ]; then
+            echo "::error::bmm-power-prod failed to turn the bot on: $(cat power.json)"
+            exit 1
+          fi
+          cat power.json
+
       - name: Deploy Stack
         run: |
           npm install -g aws-cdk
@@ -76,44 +101,26 @@ jobs:
           cdk synth  
           cdk deploy --all --require-approval never
 
-      - name: Associate EIP to EC2
+      # bmm-attach-eip-prod attaches the Elastic IP to every instance the auto scaling group
+      # launches. Turning on again also attaches it to the instance running now, which covers
+      # an instance launched before that function existed, then reports where the IP is.
+      - name: Check the bot's address
         run: |
           set -euo pipefail
-
-          INSTANCE_ARN=$(aws ecs list-container-instances --cluster MM-Bot-Cluster-prod \
-            --query 'containerInstanceArns[0]' --output text)
-          if [ -z "$INSTANCE_ARN" ] || [ "$INSTANCE_ARN" = "None" ]; then
-            echo "::error::No container instance in MM-Bot-Cluster-prod, so the bot has nowhere to run."
+          ERROR=$(aws lambda invoke --function-name bmm-power-prod \
+            --cli-binary-format raw-in-base64-out --payload '{"state": "on"}' \
+            --query FunctionError --output text power.json)
+          if [ "$ERROR" != "None" ]; then
+            echo "::error::bmm-power-prod failed: $(cat power.json)"
             exit 1
           fi
+          cat power.json
 
-          EC2_ID=$(aws ecs describe-container-instances --cluster MM-Bot-Cluster-prod \
-            --container-instances "$INSTANCE_ARN" \
-            --query 'containerInstances[0].ec2InstanceId' --output text)
-
-          ENI_ID=$(aws ec2 describe-instances \
-            --instance-ids "$EC2_ID" \
-            --query 'Reservations[0].Instances[0].NetworkInterfaces[0].NetworkInterfaceId' \
-            --output text)
-
-          # The Elastic IP stack names its own allocation, so a re-created address is picked up
-          # without editing this workflow.
-          ALLOCATION_ID=$(aws cloudformation describe-stacks \
-            --stack-name TmOpenMatchMakingBotStack-ElasticIp-prod \
-            --query "Stacks[0].Outputs[?OutputKey=='MMBotElasticIPAllocationIdOutput'].OutputValue" \
-            --output text)
-          if [ -z "$ALLOCATION_ID" ] || [ "$ALLOCATION_ID" = "None" ]; then
-            echo "::error::TmOpenMatchMakingBotStack-ElasticIp-prod has no allocation ID output."
+          PUBLIC_IP=$(jq -r '.eip.public_ip' power.json)
+          EC2_ID=$(jq -r '.eip.instance_id // empty' power.json)
+          if [ -z "$EC2_ID" ]; then
+            echo "::error::The Elastic IP $PUBLIC_IP isn't attached to any instance, so the plugin can't reach the bot."
             exit 1
           fi
-
-          aws ec2 associate-address \
-            --allocation-id "$ALLOCATION_ID" \
-            --network-interface-id "$ENI_ID" \
-            --allow-reassociation
-
-          PUBLIC_IP=$(aws ec2 describe-addresses --allocation-ids "$ALLOCATION_ID" \
-            --query 'Addresses[0].PublicIp' --output text)
-          echo "Bot instance $EC2_ID now has $PUBLIC_IP. bmm.skiff.dev must resolve to it for the plugin to connect."
+          echo "Bot instance $EC2_ID has $PUBLIC_IP. bmm.skiff.dev must resolve to it for the plugin to connect."
           echo "### Bot address: \`$PUBLIC_IP\` on \`$EC2_ID\`" >> "$GITHUB_STEP_SUMMARY"
-        

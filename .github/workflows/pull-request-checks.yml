@@ -47,4 +47,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pytest
-          pytest --maxfail=1 --disable-warnings 
+          pytest --maxfail=1 --disable-warnings
+
+      - name: Run Lambda Tests
+        run: |
+          cd lib/lambdas/bmm_power/
+          python -m pip install boto3 pytest
+          pytest --maxfail=1 --disable-warnings

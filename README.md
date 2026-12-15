@@ -2,15 +2,31 @@
 
 This is a WIP open source project for creating a matchmaking bot in discord. 
 
-## Production 
+## Production
 
-Due to the limitations with association an elastic IP to EC2 instances on ECS, we are just doing it manually. This seems to keep the IP even when making updates to the ECS task (which is good because this happens every time we push a new code change). The steps to associate a new IP, in the case that ever happens (or you are developing with the bot-service stack enabled) do the following:
+### Turning the bot on and off
 
-1. Go to AWS Console, VPC section
+The `bmm-power-prod` Lambda turns the bot on and off. Invoke it with one of:
 
-2. Click on "Elastic IPs" and select the IP address created by the CDK.
+| Event | What it does |
+| --- | --- |
+| `{"state": "on"}` | Starts the instance and the bot's task. The bot is back in 3–5 minutes. |
+| `{"state": "off"}` | Stops the bot's task, then removes its instance. |
+| `{"state": "status"}` | Reports the instance, the task and where the Elastic IP is attached. Changes nothing. |
 
-3. Click "Associate Elastic IP address" and associate it to the EC2 instance defined by CDK (dev/prod depending on the circumstances). 
+For one click, open `bmm-power-prod` in the AWS Lambda console, go to the **Test** tab, and save each event above as a test event (`on`, `off`, `status`). After that, pick one and press **Test**. From a terminal:
+
+```
+aws lambda invoke --function-name bmm-power-prod --cli-binary-format raw-in-base64-out --payload '{"state": "off"}' /dev/stdout
+```
+
+While the bot is off, only its Elastic IP is billed ($0.005/hr, about $3.65 a month). The address stays allocated, so the bot comes back on the same IP and `bmm.skiff.dev` never has to change. The Elastic IP stack also retains the address if the stack is ever deleted.
+
+A deploy turns the bot on first: the deploy can't finish while the service has nowhere to run. If the bot should stay off, turn it off again after the deploy.
+
+### Elastic IP
+
+`bmm-attach-eip-prod` attaches the Elastic IP to every instance the bot's auto scaling group launches, whether the bot was just turned on or AWS replaced the instance. No manual association is needed. The deploy checks that the address is attached and prints it in the run's summary.
 
 ## Development
 
